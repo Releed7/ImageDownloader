@@ -11,6 +11,8 @@ import java.nio.charset.Charset;
 import java.nio.charset.IllegalCharsetNameException;
 import java.nio.charset.StandardCharsets;
 import java.nio.charset.UnsupportedCharsetException;
+import java.util.LinkedHashSet;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -27,6 +29,10 @@ public class ImageDownloader {
 
     private static final Pattern CHARSET_PATTERN =
             Pattern.compile("charset\\s*=\\s*\"?([^;\\s\"]+)\"?", Pattern.CASE_INSENSITIVE);
+    private static final Pattern IMG_PATTERN =
+            Pattern.compile("<img\\b[^>]*>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+    private static final Pattern SRC_PATTERN =
+            Pattern.compile("\\bsrc\\s*=\\s*([\"'])(.*?)\\1", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
 
     public static void main(String[] args) {
         if (args.length < 1 || args.length > 2) {
@@ -172,5 +178,68 @@ public class ImageDownloader {
             }
         }
         return StandardCharsets.UTF_8;
+    }
+
+    /**
+     * Identifica etiquetas {@code <img>} en el HTML y extrae las referencias del atributo {@code src}
+     * en un {@link LinkedHashSet} para eliminar duplicados conservando el orden de aparición.
+     *
+     * @param html documento HTML completo
+     * @return conjunto ordenado de valores {@code src} sin duplicados
+     */
+    public static Set<String> extraerImagenes(String html) {
+        Set<String> referencias = new LinkedHashSet<>();
+        if (html == null || html.isBlank()) {
+            return referencias;
+        }
+
+        Matcher imgMatcher = IMG_PATTERN.matcher(html);
+        while (imgMatcher.find()) {
+            String etiqueta = imgMatcher.group();
+            Matcher srcMatcher = SRC_PATTERN.matcher(etiqueta);
+            if (srcMatcher.find()) {
+                String src = srcMatcher.group(2).trim();
+                if (!src.isEmpty()) {
+                    referencias.add(src);
+                }
+            }
+        }
+        return referencias;
+    }
+
+    /**
+     * Resuelve una referencia relativa o absoluta contra la URL de la página base.
+     * Rechaza referencias vacías y esquemas distintos a HTTP/HTTPS (como {@code data:} o {@code javascript:}).
+     *
+     * @param urlPagina  URL base del documento HTML
+     * @param referencia valor del atributo {@code src}
+     * @return URL absoluta validada de la imagen
+     * @throws MalformedURLException    si la URL resultante está mal formada
+     * @throws IllegalArgumentException si la referencia es vacía o usa un esquema no admitido
+     */
+    public static URL resolverImagen(URL urlPagina, String referencia) throws MalformedURLException {
+        if (urlPagina == null) {
+            throw new IllegalArgumentException("La URL base de la página no puede ser nula.");
+        }
+        if (referencia == null || referencia.isBlank()) {
+            throw new IllegalArgumentException("La referencia de imagen está vacía.");
+        }
+
+        String limpia = referencia.trim();
+        String lower = limpia.toLowerCase();
+        if (lower.startsWith("data:") || lower.startsWith("javascript:") || lower.startsWith("mailto:")
+                || lower.startsWith("blob:") || lower.startsWith("about:")) {
+            throw new IllegalArgumentException("Esquema de referencia no admitido: '" + limpia + "'");
+        }
+
+        URL resuelta = new URL(urlPagina, limpia);
+        String protocolo = resuelta.getProtocol();
+        if (!"http".equalsIgnoreCase(protocolo) && !"https".equalsIgnoreCase(protocolo)) {
+            throw new IllegalArgumentException("Protocolo no admitido tras resolver: '" + protocolo + "'");
+        }
+        if (resuelta.getHost() == null || resuelta.getHost().isBlank()) {
+            throw new IllegalArgumentException("La URL resuelta no contiene un servidor válido: " + resuelta);
+        }
+        return resuelta;
     }
 }
