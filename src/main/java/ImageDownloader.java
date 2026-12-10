@@ -1,13 +1,32 @@
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
 import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URL;
+import java.net.URLConnection;
+import java.nio.charset.Charset;
+import java.nio.charset.IllegalCharsetNameException;
+import java.nio.charset.StandardCharsets;
+import java.nio.charset.UnsupportedCharsetException;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Aplicación de línea de comandos para descargar imágenes de una página web
- * utilizando exclusivamente {@link URL}, {@link java.net.URLConnection} y
- * {@link java.net.HttpURLConnection}.
+ * utilizando exclusivamente {@link URL}, {@link URLConnection} y {@link HttpURLConnection}.
  */
 public class ImageDownloader {
+
+    public static final int CONNECT_TIMEOUT_MS = 10_000;
+    public static final int READ_TIMEOUT_MS = 15_000;
+    private static final int MAX_REDIRECTS = 3;
+    private static final String USER_AGENT = "ImageDownloader/1.0 (Java URLConnection)";
+
+    private static final Pattern CHARSET_PATTERN =
+            Pattern.compile("charset\\s*=\\s*\"?([^;\\s\"]+)\"?", Pattern.CASE_INSENSITIVE);
 
     public static void main(String[] args) {
         if (args.length < 1 || args.length > 2) {
@@ -17,24 +36,19 @@ public class ImageDownloader {
 
         try {
             URL url = validarURL(args[0]);
-            System.out.println("Protocolo: " + url.getProtocol());
-            System.out.println("Servidor:  " + url.getHost());
-            System.out.println("Puerto:    " + url.getPort());
-            System.out.println("Ruta:      " + url.getPath());
-        } catch (IllegalArgumentException | MalformedURLException e) {
+            System.out.println("Conectando con: " + url);
+            String html = obtenerHTML(url);
+            int limite = Math.min(500, html.length());
+            System.out.println("\nVista previa HTML (" + limite + " caracteres):");
+            System.out.println(html.substring(0, limite));
+        } catch (IllegalArgumentException | IOException e) {
             System.err.println("Error: " + e.getMessage());
             System.exit(2);
         }
     }
 
     /**
-     * Valida que el argumento corresponda a una URL sintácticamente correcta
-     * con protocolo HTTP o HTTPS y un servidor (host) válido.
-     *
-     * @param argumento cadena recibida desde la línea de comandos
-     * @return objeto {@link URL} validado
-     * @throws MalformedURLException    si no puede convertirse a URL
-     * @throws IllegalArgumentException si la URL está vacía, es inválida, usa un protocolo no permitido o carece de host
+     * Valida que el argumento corresponda a una URL HTTP/HTTPS sintácticamente válida con host.
      */
     public static URL validarURL(String argumento) throws MalformedURLException {
         if (argumento == null || argumento.isBlank()) {
@@ -61,5 +75,102 @@ public class ImageDownloader {
         }
 
         return url;
+    }
+
+    /**
+     * Abre una conexión HTTP/HTTPS usando {@link URL#openConnection()}, verifica el código de respuesta,
+     * detecta la codificación declarada en {@code Content-Type} y devuelve el documento HTML completo.
+     */
+    public static String obtenerHTML(URL url) throws IOException {
+        HttpURLConnection connection = abrirConexionHttp(url);
+        try {
+            int codigo = connection.getResponseCode();
+            String contentType = connection.getContentType();
+
+            System.out.println("\nCódigo HTTP: " + codigo);
+            System.out.println("Tipo de contenido: " + (contentType != null ? contentType : "desconocido"));
+
+            if (codigo < 200 || codigo >= 300) {
+                throw new IOException("Respuesta HTTP no exitosa al obtener HTML: código " + codigo);
+            }
+
+            Charset charset = extraerCharset(contentType);
+            StringBuilder html = new StringBuilder();
+            try (InputStream input = connection.getInputStream();
+                 BufferedReader reader = new BufferedReader(new InputStreamReader(input, charset))) {
+                String linea;
+                while ((linea = reader.readLine()) != null) {
+                    html.append(linea).append('\n');
+                }
+            }
+            return html.toString();
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+    /**
+     * Abre una conexión {@link HttpURLConnection} mediante {@link URL#openConnection()}
+     * con tiempos máximos configurados y validación controlada de redirecciones HTTP/HTTPS.
+     */
+    protected static HttpURLConnection abrirConexionHttp(URL urlInicial) throws IOException {
+        URL actual = urlInicial;
+
+        for (int salto = 0; salto <= MAX_REDIRECTS; salto++) {
+            URLConnection rawConnection = actual.openConnection();
+            if (!(rawConnection instanceof HttpURLConnection)) {
+                throw new IOException("La URL no produjo una conexión HTTP válida: " + actual);
+            }
+
+            HttpURLConnection conn = (HttpURLConnection) rawConnection;
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(READ_TIMEOUT_MS);
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestProperty("User-Agent", USER_AGENT);
+
+            int codigo = conn.getResponseCode();
+            if (esRedireccion(codigo)) {
+                String location = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (location == null || location.isBlank()) {
+                    throw new IOException("Redirección HTTP " + codigo + " sin encabezado Location.");
+                }
+                if (salto == MAX_REDIRECTS) {
+                    throw new IOException("Se excedió el máximo de redirecciones permitidas (" + MAX_REDIRECTS + ").");
+                }
+                URL destino = new URL(actual, location.trim());
+                actual = validarURL(destino.toString());
+                continue;
+            }
+            return conn;
+        }
+        throw new IOException("No se pudo completar la conexión HTTP para: " + urlInicial);
+    }
+
+    private static boolean esRedireccion(int codigo) {
+        return codigo == HttpURLConnection.HTTP_MOVED_PERM
+                || codigo == HttpURLConnection.HTTP_MOVED_TEMP
+                || codigo == HttpURLConnection.HTTP_SEE_OTHER
+                || codigo == 307
+                || codigo == 308;
+    }
+
+    /**
+     * Extrae la codificación declarada en {@code Content-Type}, usando UTF-8 por defecto.
+     */
+    public static Charset extraerCharset(String contentType) {
+        if (contentType != null) {
+            Matcher matcher = CHARSET_PATTERN.matcher(contentType);
+            if (matcher.find()) {
+                String nombre = matcher.group(1).trim();
+                try {
+                    return Charset.forName(nombre);
+                } catch (IllegalCharsetNameException | UnsupportedCharsetException ignored) {
+                    // Respaldo seguro a UTF-8
+                }
+            }
+        }
+        return StandardCharsets.UTF_8;
     }
 }
