@@ -1,0 +1,7 @@
+.idea/
+out/
+build/
+*.class
+imagenes/
+descargas/
+*.csv
